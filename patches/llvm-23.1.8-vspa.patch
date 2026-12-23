@@ -1,0 +1,1063 @@
+diff --git a/clang/include/clang/Basic/CMakeLists.txt b/clang/include/clang/Basic/CMakeLists.txt
+index d334c1d41..3fbafddab 100644
+--- a/clang/include/clang/Basic/CMakeLists.txt
++++ b/clang/include/clang/Basic/CMakeLists.txt
+@@ -102,6 +102,10 @@ clang_tablegen(BuiltinsAMDGPU.inc -gen-clang-builtins
+   SOURCE BuiltinsAMDGPU.td
+   TARGET ClangBuiltinsAMDGPU)
+ 
++clang_tablegen(BuiltinsVSPA.inc -gen-clang-builtins
++  SOURCE BuiltinsVSPA.td
++  TARGET ClangBuiltinsVSPA)
++
+ clang_tablegen(BuiltinsBPF.inc -gen-clang-builtins
+   SOURCE BuiltinsBPF.td
+   TARGET ClangBuiltinsBPF)
+diff --git a/clang/include/clang/Basic/LangOptions.def b/clang/include/clang/Basic/LangOptions.def
+index 1fb491a54..b8954f032 100644
+--- a/clang/include/clang/Basic/LangOptions.def
++++ b/clang/include/clang/Basic/LangOptions.def
+@@ -39,6 +39,10 @@
+ 
+ // FIXME: A lot of the Benign options should be Compatible instead.
+ LANGOPT(C99               , 1, 0, NotCompatible, "C99")
++LANGOPT(VSPAHalfwordPtrInt, 1, 0, NotCompatible, "VSPA: pointer/integer casts in half-word addresses")
++LANGOPT(VSPAHalfwordPtrMem, 1, 0, NotCompatible, "VSPA: pointers in memory as half-word addresses")
++LANGOPT(VSPAHalfwordOffsetOf, 1, 0, NotCompatible, "VSPA: offsetof in half-words")
++LANGOPT(VSPAHalfwordStrings, 1, 0, NotCompatible, "VSPA: string literals with 16-bit characters behind pointers")
+ LANGOPT(C11               , 1, 0, NotCompatible, "C11")
+ LANGOPT(C17               , 1, 0, NotCompatible, "C17")
+ LANGOPT(C23               , 1, 0, NotCompatible, "C23")
+diff --git a/clang/include/clang/Basic/TargetBuiltins.h b/clang/include/clang/Basic/TargetBuiltins.h
+index 5828aae48..fa63ae779 100644
+--- a/clang/include/clang/Basic/TargetBuiltins.h
++++ b/clang/include/clang/Basic/TargetBuiltins.h
+@@ -99,6 +99,17 @@ namespace clang {
+   };
+   }
+ 
++  /// VSPA builtins
++  namespace VSPA {
++  enum {
++    LastTIBuiltin = clang::Builtin::FirstTSBuiltin - 1,
++#define GET_BUILTIN_ENUMERATORS
++#include "clang/Basic/BuiltinsVSPA.inc"
++#undef GET_BUILTIN_ENUMERATORS
++    LastTSBuiltin
++  };
++  }
++
+   /// BPF builtins
+   namespace BPF {
+   enum {
+@@ -496,7 +507,8 @@ namespace clang {
+        PPC::LastTSBuiltin, NVPTX::LastTSBuiltin, AMDGPU::LastTSBuiltin,
+        X86::LastTSBuiltin, VE::LastTSBuiltin, RISCV::LastTSBuiltin,
+        Hexagon::LastTSBuiltin, Mips::LastTSBuiltin, XCore::LastTSBuiltin,
+-       SystemZ::LastTSBuiltin, WebAssembly::LastTSBuiltin, AVR::LastTSBuiltin});
++       SystemZ::LastTSBuiltin, WebAssembly::LastTSBuiltin, AVR::LastTSBuiltin,
++       VSPA::LastTSBuiltin});
+ 
+ } // end namespace clang.
+ 
+diff --git a/clang/include/clang/Basic/TargetInfo.h b/clang/include/clang/Basic/TargetInfo.h
+index 3aba4d261..4d5adb0fb 100644
+--- a/clang/include/clang/Basic/TargetInfo.h
++++ b/clang/include/clang/Basic/TargetInfo.h
+@@ -756,6 +756,33 @@ public:
+     return DefaultAlignForAttributeAligned;
+   }
+ 
++  /// Minimum alignment in bits of a record (struct or union) of the given
++  /// size in bits, when it is neither packed nor under #pragma pack; 0 for
++  /// none. (VSPA2: NXP's compiler aligns any record larger than 16 bits to
++  /// 32 bits.)
++  virtual unsigned getMinRecordAlign(uint64_t SizeInBits) const { return 0; }
++
++  /// The narrowest type a packed (-fshort-enums) enum may take, in bits; 0
++  /// for char. (VSPA2: 16, NXP's compiler sizes enums by their range but
++  /// never below 16 bits.)
++  virtual unsigned getMinPackedEnumWidth() const { return 0; }
++
++  /// Whether a run of bit-fields and its non-bit-field neighbours never
++  /// share a storage unit: the run starts on a unit of its first field's
++  /// type, and the next non-bit-field member starts after the run's largest
++  /// unit; bit-fields inside the run still pack across type changes.
++  /// (VSPA2: NXP's compiler, measured.)
++  virtual bool bitFieldRunsOwnUnits() const { return false; }
++
++  /// The unit, in chars, of N in __attribute__((aligned(N))) (GNU
++  /// spelling only; _Alignas and alignas count chars). (VSPA2: 2, NXP's
++  /// compiler counts its 16-bit chars.)
++  virtual unsigned getGNUAlignedUnit() const { return 1; }
++
++  /// Whether __attribute__((aligned(N))) on a struct, union or enum type is
++  /// ignored (with a warning). (VSPA2: NXP's compiler ignores it, measured.)
++  virtual bool ignoresGNUAlignedOnTags() const { return false; }
++
+   /// getMinGlobalAlign - Return the minimum alignment of a global variable,
+   /// unless its alignment is explicitly reduced via attributes. If \param
+   /// HasNonWeakDef is true, this concerns a VarDecl which has a definition
+diff --git a/clang/include/clang/Options/Options.td b/clang/include/clang/Options/Options.td
+index a7b94639e..5c2434527 100644
+--- a/clang/include/clang/Options/Options.td
++++ b/clang/include/clang/Options/Options.td
+@@ -4422,6 +4422,37 @@ defm short_enums : BoolFOption<"short-enums",
+           "Allocate to an enum type only as many bytes as it"
+            " needs for the declared range of possible values">,
+   NegFlag<SetFalse>>;
++defm vspa_halfword_ptrint : BoolFOption<"vspa-halfword-ptrint",
++  LangOpts<"VSPAHalfwordPtrInt">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "VSPA: a pointer cast to an integer is its half-word address, as "
++          "with NXP's compiler (default on vspa2)">,
++  NegFlag<SetFalse>>;
++defm vspa_halfword_pointers_in_memory : BoolFOption<"vspa-halfword-pointers-in-memory",
++  LangOpts<"VSPAHalfwordPtrMem">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "VSPA: pointers in memory are half-word addresses, as with NXP's "
++          "compiler (interop mode; every object of a program must use it)">,
++  NegFlag<SetFalse>>;
++defm vspa_halfword_offsetof : BoolFOption<"vspa-halfword-offsetof",
++  LangOpts<"VSPAHalfwordOffsetOf">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "VSPA: offsetof counts half-words, as with NXP's compiler; the "
++          "layout and sizeof stay as they are">,
++  NegFlag<SetFalse>>;
++defm vspa_halfword_strings : BoolFOption<"vspa-halfword-strings",
++  LangOpts<"VSPAHalfwordStrings">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "VSPA: a string literal used as a pointer has 16-bit characters, for "
++          "code of NXP's compiler; clang's own code must not read through it">,
++  NegFlag<SetFalse>>;
++def fvspa_nxp_compat : Flag<["-"], "fvspa-nxp-compat">, Group<f_Group>,
++  Visibility<[ClangOption]>,
++  HelpText<"VSPA: the data model options for programs shared with NXP's "
++           "compiler: -fvspa-halfword-pointers-in-memory, "
++           "-fvspa-halfword-offsetof, -fvspa-halfword-strings">;
++def fno_vspa_nxp_compat : Flag<["-"], "fno-vspa-nxp-compat">, Group<f_Group>,
++  Visibility<[ClangOption]>;
+ defm char8__t : BoolFOption<"char8_t",
+   LangOpts<"Char8">, Default<cpp20.KeyPath>,
+   PosFlag<SetTrue, [], [ClangOption], "Enable">,
+diff --git a/clang/include/clang/Parse/Parser.h b/clang/include/clang/Parse/Parser.h
+index 892715a6d..0a96c806f 100644
+--- a/clang/include/clang/Parse/Parser.h
++++ b/clang/include/clang/Parse/Parser.h
+@@ -7138,6 +7138,7 @@ private:
+   std::unique_ptr<PragmaHandler> STDCCXLIMITHandler;
+   std::unique_ptr<PragmaHandler> STDCUnknownHandler;
+   std::unique_ptr<PragmaHandler> AttributePragmaHandler;
++  std::unique_ptr<PragmaHandler> VSPACplusplusHandler;
+   std::unique_ptr<PragmaHandler> MaxTokensHerePragmaHandler;
+   std::unique_ptr<PragmaHandler> MaxTokensTotalPragmaHandler;
+   std::unique_ptr<PragmaHandler> ExportHandler;
+diff --git a/clang/lib/AST/ASTContext.cpp b/clang/lib/AST/ASTContext.cpp
+index 222881154..40054cc20 100644
+--- a/clang/lib/AST/ASTContext.cpp
++++ b/clang/lib/AST/ASTContext.cpp
+@@ -5600,13 +5600,15 @@ bool ASTContext::computeBestEnumTypes(bool IsPacked, unsigned NumNegativeBits,
+   unsigned IntWidth = Target->getIntWidth();
+   unsigned CharWidth = Target->getCharWidth();
+   unsigned ShortWidth = Target->getShortWidth();
++  // A target may not let packed enums go below a given width.
++  bool PackChar = IsPacked && Target->getMinPackedEnumWidth() <= CharWidth;
+   bool EnumTooLarge = false;
+   unsigned BestWidth;
+   if (NumNegativeBits) {
+     // If there is a negative value, figure out the smallest integer type (of
+     // int/long/longlong) that fits.
+     // If it's packed, check also if it fits a char or a short.
+-    if (IsPacked && NumNegativeBits <= CharWidth &&
++    if (PackChar && NumNegativeBits <= CharWidth &&
+         NumPositiveBits < CharWidth) {
+       BestType = SignedCharTy;
+       BestWidth = CharWidth;
+@@ -5635,7 +5637,7 @@ bool ASTContext::computeBestEnumTypes(bool IsPacked, unsigned NumNegativeBits,
+     // If there is no negative value, figure out the smallest type that fits
+     // all of the enumerator values.
+     // If it's packed, check also if it fits a char or a short.
+-    if (IsPacked && NumPositiveBits <= CharWidth) {
++    if (PackChar && NumPositiveBits <= CharWidth) {
+       BestType = UnsignedCharTy;
+       BestPromotionType = IntTy;
+       BestWidth = CharWidth;
+diff --git a/clang/lib/AST/AttrImpl.cpp b/clang/lib/AST/AttrImpl.cpp
+index cfd47e82b..e47e0d569 100644
+--- a/clang/lib/AST/AttrImpl.cpp
++++ b/clang/lib/AST/AttrImpl.cpp
+@@ -15,6 +15,7 @@
+ #include "clang/AST/Attr.h"
+ #include "clang/AST/Expr.h"
+ #include "clang/AST/Type.h"
++#include "clang/Basic/TargetInfo.h"
+ #include <optional>
+ #include <type_traits>
+ using namespace clang;
+@@ -273,7 +274,8 @@ unsigned AlignedAttr::getAlignment(ASTContext &Ctx) const {
+   // Handle alignmentExpr case.
+   if (alignmentExpr)
+     return alignmentExpr->EvaluateKnownConstInt(Ctx).getZExtValue() *
+-           Ctx.getCharWidth();
++           Ctx.getCharWidth() *
++           (isGNU() ? Ctx.getTargetInfo().getGNUAlignedUnit() : 1);
+ 
+   return Ctx.getTargetDefaultAlignForAttributeAligned();
+ }
+diff --git a/clang/lib/AST/ExprConstant.cpp b/clang/lib/AST/ExprConstant.cpp
+index 120af89a9..b687d8761 100644
+--- a/clang/lib/AST/ExprConstant.cpp
++++ b/clang/lib/AST/ExprConstant.cpp
+@@ -10246,6 +10246,11 @@ bool PointerExprEvaluator::VisitCastExpr(const CastExpr *E) {
+       if (N == Info.Ctx.getTargetNullPointerValue(E->getType())) {
+         Result.setNull(Info.Ctx, E->getType());
+       } else {
++        // -fvspa-halfword-ptrint: the integer is a half-word address; the
++        // pointer is the byte address, rotated left by one (a bijection on
++        // 32 bits; CodeGen does the same at run time).
++        if (Info.Ctx.getLangOpts().VSPAHalfwordPtrInt && Size == 32)
++          N = ((N << 1) | (N >> 31)) & 0xffffffffu;
+         Result.Base = (Expr *)nullptr;
+         Result.InvalidBase = false;
+         Result.Offset = CharUnits::fromQuantity(N);
+@@ -18803,10 +18808,17 @@ bool DataRecursiveIntBinOpEvaluator::
+   const APValue &LHSVal = LHSResult.Val;
+   const APValue &RHSVal = RHSResult.Val;
+ 
++  // -fvspa-halfword-ptrint: the integer view of an address counts
++  // half-words, the lvalue's offset bytes.
++  auto PtrIntUnits = [&](const APSInt &K) {
++    return Info.Ctx.getLangOpts().VSPAHalfwordPtrInt ? APSInt(K << 1, K.isUnsigned()) : K;
++  };
++
+   // Handle cases like (unsigned long)&a + 4.
+   if (E->isAdditiveOp() && LHSVal.isLValue() && RHSVal.isInt()) {
+     Result = LHSVal;
+-    addOrSubLValueAsInteger(Result, RHSVal.getInt(), E->getOpcode() == BO_Sub);
++    addOrSubLValueAsInteger(Result, PtrIntUnits(RHSVal.getInt()),
++                            E->getOpcode() == BO_Sub);
+     return true;
+   }
+ 
+@@ -18814,7 +18826,8 @@ bool DataRecursiveIntBinOpEvaluator::
+   if (E->getOpcode() == BO_Add &&
+       RHSVal.isLValue() && LHSVal.isInt()) {
+     Result = RHSVal;
+-    addOrSubLValueAsInteger(Result, LHSVal.getInt(), /*IsSub*/false);
++    addOrSubLValueAsInteger(Result, PtrIntUnits(LHSVal.getInt()),
++                            /*IsSub*/false);
+     return true;
+   }
+ 
+@@ -19904,6 +19917,9 @@ bool IntExprEvaluator::VisitCastExpr(const CastExpr *E) {
+     LV.moveInto(V);
+     if (!V.toIntegralConstant(AsInt, SrcType, Info.Ctx))
+       llvm_unreachable("Can't cast this!");
++    if (Info.Ctx.getLangOpts().VSPAHalfwordPtrInt &&
++        AsInt.getBitWidth() == 32)
++      AsInt = APSInt(AsInt.rotr(1), AsInt.isUnsigned());
+ 
+     return Success(HandleIntToIntCast(Info, E, DestType, SrcType, AsInt), E);
+   }
+diff --git a/clang/lib/AST/RecordLayoutBuilder.cpp b/clang/lib/AST/RecordLayoutBuilder.cpp
+index 854f88f20..b7166132c 100644
+--- a/clang/lib/AST/RecordLayoutBuilder.cpp
++++ b/clang/lib/AST/RecordLayoutBuilder.cpp
+@@ -611,6 +611,12 @@ protected:
+   LLVM_PREFERRED_TYPE(bool)
+   unsigned IsMsStruct : 1;
+ 
++  /// With TargetInfo::bitFieldRunsOwnUnits: the end (in bits) of the last
++  /// storage unit of the current run of bit-fields, 0 outside a run, and
++  /// whether that unit still takes bit-fields (a zero-width one closes it).
++  uint64_t BitFieldRunEnd = 0;
++  bool BitFieldUnitOpen = false;
++
+   /// UnfilledBitsInLastUnit - If the last field laid out was a bitfield,
+   /// this contains the number of bits in the last unit that can be used for
+   /// an adjacent bitfield if necessary.  The unit in question is usually
+@@ -1649,6 +1655,7 @@ void ItaniumRecordLayoutBuilder::LayoutBitField(const FieldDecl *D) {
+   // Compute the next available bit offset.
+   uint64_t FieldOffset =
+     IsUnion ? 0 : (getDataSizeInBits() - UnfilledBitsInLastUnit);
++  bool InUnitOfRun = false; // bitFieldRunsOwnUnits: placed in an open unit
+ 
+   // Handle targets that don't honor bitfield type alignment.
+   if (!IsMsStruct && !Context.getTargetInfo().useBitFieldTypeAlignment()) {
+@@ -1728,8 +1735,32 @@ void ItaniumRecordLayoutBuilder::LayoutBitField(const FieldDecl *D) {
+     // #pragma pack, with any value, suppresses the insertion of padding.
+     bool AllowPadding = MaxFieldAlignment.isZero();
+ 
++    // bitFieldRunsOwnUnits: a unit has the type of the bit-field that opens
++    // it. A later bit-field that still fits in it goes there and changes
++    // neither size nor alignment; one that does not fit (or follows a
++    // zero-width one) opens a unit of its own type, aligned to it. A run
++    // never shares a unit with the member before it.
++    bool OwnUnits = Context.getTargetInfo().bitFieldRunsOwnUnits() &&
++                    !IsUnion && AllowPadding && !FieldPacked &&
++                    !ExplicitFieldAlign;
++    if (OwnUnits) {
++      if (BitFieldUnitOpen && FieldSize &&
++          FieldOffset + FieldSize <= BitFieldRunEnd) {
++        InUnitOfRun = true;
++      } else {
++        FieldOffset = llvm::alignTo(FieldOffset, FieldAlign);
++        UnpackedFieldOffset = llvm::alignTo(UnpackedFieldOffset, FieldAlign);
++        BitFieldUnitOpen = FieldSize != 0;
++        BitFieldRunEnd = std::max(BitFieldRunEnd,
++                                  FieldSize ? FieldOffset + StorageUnitSize
++                                            : FieldOffset);
++      }
++    }
++
+     // Compute the real offset.
+-    if (FieldSize == 0 ||
++    if (OwnUnits) {
++      // decided above
++    } else if (FieldSize == 0 ||
+         (AllowPadding &&
+          (FieldOffset & (FieldAlign - 1)) + FieldSize > StorageUnitSize)) {
+       FieldOffset = llvm::alignTo(FieldOffset, FieldAlign);
+@@ -1840,7 +1871,10 @@ void ItaniumRecordLayoutBuilder::LayoutBitField(const FieldDecl *D) {
+   // Update the size.
+   setSize(std::max(getSizeInBits(), getDataSizeInBits()));
+ 
+-  // Remember max struct/class alignment.
++  // Remember max struct/class alignment (a bit-field inside a unit an
++  // earlier one opened adds none, bitFieldRunsOwnUnits).
++  if (InUnitOfRun)
++    return;
+   UnadjustedAlignment =
+       std::max(UnadjustedAlignment, Context.toCharUnitsFromBits(FieldAlign));
+   UpdateAlignment(Context.toCharUnitsFromBits(FieldAlign),
+@@ -1849,6 +1883,16 @@ void ItaniumRecordLayoutBuilder::LayoutBitField(const FieldDecl *D) {
+ 
+ void ItaniumRecordLayoutBuilder::LayoutField(const FieldDecl *D,
+                                              bool InsertExtraPadding) {
++  // The member after a run of bit-fields starts after the run's last unit.
++  if (BitFieldRunEnd && !D->isBitField()) {
++    if (!IsUnion && !Packed && MaxFieldAlignment.isZero()) {
++      setDataSize(std::max(getDataSizeInBits(), BitFieldRunEnd));
++      UnfilledBitsInLastUnit = 0;
++    }
++    BitFieldRunEnd = 0;
++    BitFieldUnitOpen = false;
++  }
++
+   auto *FieldClass = D->getType()->getAsCXXRecordDecl();
+   bool IsOverlappingEmptyField =
+       D->isPotentiallyOverlapping() && FieldClass->isEmpty();
+@@ -2150,6 +2194,13 @@ void ItaniumRecordLayoutBuilder::FinishLayout(const NamedDecl *D) {
+   // size.
+   setSize(std::max(getSizeInBits(), (uint64_t)Context.toBits(PaddedFieldSize)));
+ 
++  // A target's minimum record alignment (packed records and #pragma pack
++  // keep theirs).
++  if (!Packed && MaxFieldAlignment.isZero())
++    if (unsigned MinAlign =
++            Context.getTargetInfo().getMinRecordAlign(getSizeInBits()))
++      UpdateAlignment(Context.toCharUnitsFromBits(MinAlign));
++
+   // Finally, round the size of the record up to the alignment of the
+   // record itself.
+   uint64_t UnpaddedSize = getSizeInBits() - UnfilledBitsInLastUnit;
+diff --git a/clang/lib/Basic/CMakeLists.txt b/clang/lib/Basic/CMakeLists.txt
+index 21851e79b..419dcfa7f 100644
+--- a/clang/lib/Basic/CMakeLists.txt
++++ b/clang/lib/Basic/CMakeLists.txt
+@@ -108,6 +108,7 @@ add_clang_library(clangBasic
+   Targets/LoongArch.cpp
+   Targets/M68k.cpp
+   Targets/MSP430.cpp
++  Targets/VSPA.cpp
+   Targets/Mips.cpp
+   Targets/NVPTX.cpp
+   Targets/OSTargets.cpp
+diff --git a/clang/lib/Basic/Targets.cpp b/clang/lib/Basic/Targets.cpp
+index 8c01cfca8..1b9535ca0 100644
+--- a/clang/lib/Basic/Targets.cpp
++++ b/clang/lib/Basic/Targets.cpp
+@@ -26,6 +26,7 @@
+ #include "Targets/LoongArch.h"
+ #include "Targets/M68k.h"
+ #include "Targets/MSP430.h"
++#include "Targets/VSPA.h"
+ #include "Targets/Mips.h"
+ #include "Targets/NVPTX.h"
+ #include "Targets/OSTargets.h"
+@@ -281,6 +282,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
+   case llvm::Triple::bpfel:
+     return std::make_unique<BPFTargetInfo>(Triple, Opts);
+ 
++  case llvm::Triple::vspa2:
++    return std::make_unique<VSPATargetInfo>(Triple, Opts);
++
+   case llvm::Triple::msp430:
+     return std::make_unique<MSP430TargetInfo>(Triple, Opts);
+ 
+diff --git a/clang/lib/CodeGen/CGExprAgg.cpp b/clang/lib/CodeGen/CGExprAgg.cpp
+index bc35ffdaa..dd3b21093 100644
+--- a/clang/lib/CodeGen/CGExprAgg.cpp
++++ b/clang/lib/CodeGen/CGExprAgg.cpp
+@@ -148,7 +148,17 @@ public:
+   void VisitDeclRefExpr(DeclRefExpr *E) { EmitAggLoadOfLValue(E); }
+   void VisitMemberExpr(MemberExpr *ME) { EmitAggLoadOfLValue(ME); }
+   void VisitUnaryDeref(UnaryOperator *E) { EmitAggLoadOfLValue(E); }
+-  void VisitStringLiteral(StringLiteral *E) { EmitAggLoadOfLValue(E); }
++  void VisitStringLiteral(StringLiteral *E) {
++    // The array itself, not a pointer to it: with -fvspa-halfword-strings
++    // too it keeps its own character type.
++    if (CGF.getLangOpts().VSPAHalfwordStrings) {
++      LValue LV = CGF.MakeAddrLValue(
++          CGF.CGM.GetAddrOfConstantStringFromLiteral(E, ".str", true),
++          E->getType(), AlignmentSource::Decl);
++      return EmitFinalDestCopy(E->getType(), LV);
++    }
++    EmitAggLoadOfLValue(E);
++  }
+   void VisitCompoundLiteralExpr(CompoundLiteralExpr *E);
+   void VisitArraySubscriptExpr(ArraySubscriptExpr *E) {
+     EmitAggLoadOfLValue(E);
+diff --git a/clang/lib/CodeGen/CGExprConstant.cpp b/clang/lib/CodeGen/CGExprConstant.cpp
+index 27b7423a4..4488ec2ce 100644
+--- a/clang/lib/CodeGen/CGExprConstant.cpp
++++ b/clang/lib/CodeGen/CGExprConstant.cpp
+@@ -2221,6 +2221,10 @@ llvm::Constant *ConstantLValueEmitter::tryEmit() {
+   if (isa<llvm::PointerType>(destTy))
+     return llvm::ConstantExpr::getPointerCast(value, destTy);
+ 
++  // -fvspa-halfword-ptrint: the integer is the half-word address
++  if (CGM.getLangOpts().VSPAHalfwordPtrInt)
++    value = llvm::ConstantExpr::getAddrSpaceCast(
++        value, llvm::PointerType::get(CGM.getLLVMContext(), 1));
+   return llvm::ConstantExpr::getPtrToInt(value, destTy);
+ }
+ 
+diff --git a/clang/lib/CodeGen/CGExprScalar.cpp b/clang/lib/CodeGen/CGExprScalar.cpp
+index 6f7b7e7d6..94da7ec63 100644
+--- a/clang/lib/CodeGen/CGExprScalar.cpp
++++ b/clang/lib/CodeGen/CGExprScalar.cpp
+@@ -2990,7 +2990,17 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
+     llvm::Value* IntResult =
+       Builder.CreateIntCast(Src, MiddleTy, InputSigned, "conv");
+ 
+-    auto *IntToPtr = Builder.CreateIntToPtr(IntResult, DestLLVMTy);
++    llvm::Value *IntToPtr;
++    if (CGF.getLangOpts().VSPAHalfwordPtrInt) {
++      // the integer is a half-word address (address space 1); the cast to
++      // address space 0 makes it the byte address
++      IntToPtr = Builder.CreateAddrSpaceCast(
++          Builder.CreateIntToPtr(IntResult,
++                                 llvm::PointerType::get(CGF.getLLVMContext(), 1)),
++          DestLLVMTy);
++    } else {
++      IntToPtr = Builder.CreateIntToPtr(IntResult, DestLLVMTy);
++    }
+ 
+     if (CGF.CGM.getCodeGenOpts().StrictVTablePointers) {
+       // Going from integer to pointer that could be dynamic requires reloading
+@@ -3016,6 +3026,9 @@ Value *ScalarExprEmitter::VisitCastExpr(CastExpr *CE) {
+     }
+ 
+     PtrExpr = CGF.authPointerToPointerCast(PtrExpr, E->getType(), DestTy);
++    if (CGF.getLangOpts().VSPAHalfwordPtrInt)
++      PtrExpr = Builder.CreateAddrSpaceCast(
++          PtrExpr, llvm::PointerType::get(CGF.getLLVMContext(), 1));
+     return Builder.CreatePtrToInt(PtrExpr, ConvertType(DestTy));
+   }
+   case CK_ToVoid: {
+diff --git a/clang/lib/CodeGen/CMakeLists.txt b/clang/lib/CodeGen/CMakeLists.txt
+index 853f038c4..69f7f115a 100644
+--- a/clang/lib/CodeGen/CMakeLists.txt
++++ b/clang/lib/CodeGen/CMakeLists.txt
+@@ -140,6 +140,7 @@ add_clang_library(clangCodeGen
+   Targets/ARC.cpp
+   Targets/ARM.cpp
+   Targets/AVR.cpp
++  Targets/VSPA.cpp
+   Targets/BPF.cpp
+   Targets/CSKY.cpp
+   Targets/DirectX.cpp
+diff --git a/clang/lib/CodeGen/CodeGenModule.cpp b/clang/lib/CodeGen/CodeGenModule.cpp
+index a910e5e0c..61f34285c 100644
+--- a/clang/lib/CodeGen/CodeGenModule.cpp
++++ b/clang/lib/CodeGen/CodeGenModule.cpp
+@@ -226,6 +226,8 @@ createTargetCodeGenInfo(CodeGenModule &CGM) {
+   case llvm::Triple::nvptx64:
+     return createNVPTXTargetCodeGenInfo(CGM);
+ 
++  case llvm::Triple::vspa2:
++    return createVSPATargetCodeGenInfo(CGM);
+   case llvm::Triple::msp430:
+     return createMSP430TargetCodeGenInfo(CGM);
+ 
+@@ -7564,11 +7566,39 @@ GenerateStringLiteral(llvm::Constant *C, llvm::GlobalValue::LinkageTypes LT,
+   return GV;
+ }
+ 
++/// -fvspa-halfword-strings: the literal behind a pointer, one 16-bit unit per
++/// character, as NXP's compiler stores it (its char has 16 bits). Arrays
++/// initialized from a literal do not come through here.
++ConstantAddress
++CodeGenModule::GetAddrOfVSPAHalfwordString(const StringLiteral *S,
++                                           StringRef Name) {
++  SmallVector<uint16_t, 32> Units;
++  for (unsigned I = 0, E = S->getLength(); I != E; ++I)
++    Units.push_back(S->getCodeUnit(I));
++  Units.resize(getContext().getAsConstantArrayType(S->getType())->getZExtSize());
++  llvm::Constant *C = llvm::ConstantDataArray::get(VMContext, Units);
++  CharUnits Alignment = CharUnits::fromQuantity(2);
++  llvm::GlobalVariable *GV = nullptr;
++  if (!LangOpts.WritableStrings)
++    GV = ConstantStringMap.lookup(C);
++  if (!GV) {
++    GV = GenerateStringLiteral(C, llvm::GlobalValue::PrivateLinkage, *this,
++                               Name, Alignment);
++    if (!LangOpts.WritableStrings)
++      ConstantStringMap[C] = GV;
++  }
++  return ConstantAddress(castStringLiteralToDefaultAddressSpace(*this, GV),
++                         GV->getValueType(), Alignment);
++}
++
+ /// GetAddrOfConstantStringFromLiteral - Return a pointer to a
+ /// constant array for the given string literal.
+ ConstantAddress
+ CodeGenModule::GetAddrOfConstantStringFromLiteral(const StringLiteral *S,
+-                                                  StringRef Name) {
++                                                  StringRef Name, bool Object) {
++  if (getLangOpts().VSPAHalfwordStrings && !Object &&
++      S->getCharByteWidth() == 1)
++    return GetAddrOfVSPAHalfwordString(S, Name);
+   CharUnits Alignment =
+       getContext().getAlignOfGlobalVarInChars(S->getType(), /*VD=*/nullptr);
+ 
+diff --git a/clang/lib/CodeGen/CodeGenModule.h b/clang/lib/CodeGen/CodeGenModule.h
+index f62c761be..c2e4d704b 100644
+--- a/clang/lib/CodeGen/CodeGenModule.h
++++ b/clang/lib/CodeGen/CodeGenModule.h
+@@ -1267,8 +1267,11 @@ public:
+ 
+   /// Return a pointer to a constant array for the given string literal.
+   ConstantAddress
++  GetAddrOfVSPAHalfwordString(const StringLiteral *S, StringRef Name);
++  ConstantAddress
+   GetAddrOfConstantStringFromLiteral(const StringLiteral *S,
+-                                     StringRef Name = ".str");
++                                     StringRef Name = ".str",
++                                     bool Object = false);
+ 
+   /// Return a pointer to a constant array for the given ObjCEncodeExpr node.
+   ConstantAddress
+diff --git a/clang/lib/CodeGen/TargetInfo.h b/clang/lib/CodeGen/TargetInfo.h
+index 9405cf012..fe61344cb 100644
+--- a/clang/lib/CodeGen/TargetInfo.h
++++ b/clang/lib/CodeGen/TargetInfo.h
+@@ -507,6 +507,9 @@ createWindowsARMTargetCodeGenInfo(CodeGenModule &CGM, ARMABIKind K);
+ std::unique_ptr<TargetCodeGenInfo>
+ createAVRTargetCodeGenInfo(CodeGenModule &CGM, unsigned NPR, unsigned NRR);
+ 
++std::unique_ptr<TargetCodeGenInfo>
++createVSPATargetCodeGenInfo(CodeGenModule &CGM);
++
+ std::unique_ptr<TargetCodeGenInfo>
+ createBPFTargetCodeGenInfo(CodeGenModule &CGM);
+ 
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index db7893c54..121578800 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -7506,11 +7506,37 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
+                        (RTTIMode == ToolChain::RM_Disabled)))
+     CmdArgs.push_back("-fno-rtti");
+ 
+-  // -fshort-enums=0 is default for all architectures except Hexagon and z/OS.
++  // -fshort-enums=0 is default for all architectures except Hexagon, VSPA2
++  // (NXP's compiler sizes enums by their range) and z/OS.
+   if (Args.hasFlag(options::OPT_fshort_enums, options::OPT_fno_short_enums,
+-                   TC.getArch() == llvm::Triple::hexagon || Triple.isOSzOS()))
++                   TC.getArch() == llvm::Triple::hexagon ||
++                       TC.getArch() == llvm::Triple::vspa2 || Triple.isOSzOS()))
+     CmdArgs.push_back("-fshort-enums");
+ 
++  // VSPA2: pointer/integer casts in half-word addresses, as NXP's compiler
++  // (whose char is 16 bits) has them; -fno-vspa-halfword-ptrint for
++  // portable code.
++  if (TC.getArch() == llvm::Triple::vspa2 &&
++      Args.hasFlag(options::OPT_fvspa_halfword_ptrint,
++                   options::OPT_fno_vspa_halfword_ptrint, true))
++    CmdArgs.push_back("-fvspa-halfword-ptrint");
++  // VSPA2 interop mode: pointers in memory as half-word addresses (off by
++  // default; the whole program must agree).
++  // -fvspa-nxp-compat turns on this and the two options below.
++  if (TC.getArch() == llvm::Triple::vspa2) {
++    bool Compat = Args.hasFlag(options::OPT_fvspa_nxp_compat,
++                               options::OPT_fno_vspa_nxp_compat, false);
++    if (Args.hasFlag(options::OPT_fvspa_halfword_pointers_in_memory,
++                     options::OPT_fno_vspa_halfword_pointers_in_memory, Compat))
++      CmdArgs.push_back("-fvspa-halfword-pointers-in-memory");
++    if (Args.hasFlag(options::OPT_fvspa_halfword_offsetof,
++                     options::OPT_fno_vspa_halfword_offsetof, Compat))
++      CmdArgs.push_back("-fvspa-halfword-offsetof");
++    if (Args.hasFlag(options::OPT_fvspa_halfword_strings,
++                     options::OPT_fno_vspa_halfword_strings, Compat))
++      CmdArgs.push_back("-fvspa-halfword-strings");
++  }
++
+   RenderCharacterOptions(Args, AuxTriple ? *AuxTriple : RawTriple, CmdArgs);
+ 
+   // -fuse-cxa-atexit is default.
+diff --git a/clang/lib/Parse/ParsePragma.cpp b/clang/lib/Parse/ParsePragma.cpp
+index f58d2c70b..c7d76e550 100644
+--- a/clang/lib/Parse/ParsePragma.cpp
++++ b/clang/lib/Parse/ParsePragma.cpp
+@@ -385,6 +385,21 @@ struct PragmaAttributeHandler : public PragmaHandler {
+   ParsedAttributes AttributesForPragmaAttribute;
+ };
+ 
++/// "\#pragma cplusplus on|off|reset" (vspa2): NXP's VSPA compiler takes C++
++/// function overloading in the region it opens; its SDK headers declare
++/// overloaded inline functions there. Mapped to
++/// "#pragma clang attribute __vspa_cplusplus.push(__attribute__((
++/// overloadable)), apply_to = function)": on pushes, off and reset pop what
++/// on pushed. Other C++ in such a region is not accepted.
++struct PragmaVSPACplusplusHandler : public PragmaHandler {
++  PragmaVSPACplusplusHandler(AttributeFactory &AttrFactory)
++      : PragmaHandler("cplusplus"), Attrs(AttrFactory) {}
++  void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
++                    Token &FirstToken) override;
++  ParsedAttributes Attrs;
++  unsigned Depth = 0;
++};
++
+ struct PragmaMaxTokensHereHandler : public PragmaHandler {
+   PragmaMaxTokensHereHandler() : PragmaHandler("max_tokens_here") {}
+   void HandlePragma(Preprocessor &PP, PragmaIntroducer Introducer,
+@@ -561,6 +576,12 @@ void Parser::initializePragmaHandlers() {
+       std::make_unique<PragmaAttributeHandler>(AttrFactory);
+   PP.AddPragmaHandler("clang", AttributePragmaHandler.get());
+ 
++  if (getTargetInfo().getTriple().getArch() == llvm::Triple::vspa2) {
++    VSPACplusplusHandler =
++        std::make_unique<PragmaVSPACplusplusHandler>(AttrFactory);
++    PP.AddPragmaHandler(VSPACplusplusHandler.get());
++  }
++
+   MaxTokensHerePragmaHandler = std::make_unique<PragmaMaxTokensHereHandler>();
+   PP.AddPragmaHandler("clang", MaxTokensHerePragmaHandler.get());
+ 
+@@ -701,6 +722,11 @@ void Parser::resetPragmaHandlers() {
+   PP.RemovePragmaHandler("clang", AttributePragmaHandler.get());
+   AttributePragmaHandler.reset();
+ 
++  if (VSPACplusplusHandler) {
++    PP.RemovePragmaHandler(VSPACplusplusHandler.get());
++    VSPACplusplusHandler.reset();
++  }
++
+   PP.RemovePragmaHandler("clang", MaxTokensHerePragmaHandler.get());
+   MaxTokensHerePragmaHandler.reset();
+ 
+@@ -4192,6 +4218,66 @@ void PragmaAttributeHandler::HandlePragma(Preprocessor &PP,
+                       /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
+ }
+ 
++void PragmaVSPACplusplusHandler::HandlePragma(Preprocessor &PP,
++                                              PragmaIntroducer Introducer,
++                                              Token &FirstToken) {
++  Token Tok;
++  PP.Lex(Tok);
++  const IdentifierInfo *II =
++      Tok.is(tok::identifier) ? Tok.getIdentifierInfo() : nullptr;
++  bool On = II && II->isStr("on");
++  if (!On && !(II && (II->isStr("off") || II->isStr("reset")))) {
++    PP.Diag(Tok.getLocation(), diag::warn_pragma_expected_identifier)
++        << "cplusplus";
++    return;
++  }
++  PP.Lex(Tok);
++  if (Tok.isNot(tok::eod))
++    PP.Diag(Tok.getLocation(), diag::warn_pragma_extra_tokens_at_eol)
++        << "cplusplus";
++  if (!On && Depth == 0)
++    return;
++  Depth += On ? 1 : -1;
++  SourceLocation Loc = FirstToken.getLocation();
++  auto *Info = new (PP.getPreprocessorAllocator()) PragmaAttributeInfo(Attrs);
++  Info->Namespace = PP.getIdentifierInfo("__vspa_cplusplus");
++  Info->Action = On ? PragmaAttributeInfo::Push : PragmaAttributeInfo::Pop;
++  if (On) {
++    // __attribute__ ( ( overloadable ) ) , apply_to = function <eof>
++    SmallVector<Token, 12> T;
++    auto Add = [&](tok::TokenKind K, const char *Name = nullptr) {
++      Token X;
++      X.startToken();
++      X.setKind(K);
++      X.setLocation(Loc);
++      if (Name)
++        X.setIdentifierInfo(PP.getIdentifierInfo(Name));
++      T.push_back(X);
++    };
++    Add(tok::kw___attribute, "__attribute__");
++    Add(tok::l_paren);
++    Add(tok::l_paren);
++    Add(tok::identifier, "overloadable");
++    Add(tok::r_paren);
++    Add(tok::r_paren);
++    Add(tok::comma);
++    Add(tok::identifier, "apply_to");
++    Add(tok::equal);
++    Add(tok::identifier, "function");
++    Add(tok::eof);
++    markAsReinjectedForRelexing(T);
++    Info->Tokens = llvm::ArrayRef(T).copy(PP.getPreprocessorAllocator());
++  }
++  auto TokenArray = std::make_unique<Token[]>(1);
++  TokenArray[0].startToken();
++  TokenArray[0].setKind(tok::annot_pragma_attribute);
++  TokenArray[0].setLocation(Loc);
++  TokenArray[0].setAnnotationEndLoc(Loc);
++  TokenArray[0].setAnnotationValue(static_cast<void *>(Info));
++  PP.EnterTokenStream(std::move(TokenArray), 1,
++                      /*DisableMacroExpansion=*/false, /*IsReinject=*/false);
++}
++
+ // Handle '#pragma clang max_tokens 12345'.
+ void PragmaMaxTokensHereHandler::HandlePragma(Preprocessor &PP,
+                                               PragmaIntroducer Introducer,
+diff --git a/clang/lib/Sema/SemaDeclAttr.cpp b/clang/lib/Sema/SemaDeclAttr.cpp
+index 1b272b541..6625ee9ba 100644
+--- a/clang/lib/Sema/SemaDeclAttr.cpp
++++ b/clang/lib/Sema/SemaDeclAttr.cpp
+@@ -4761,6 +4761,12 @@ static void handleAlignedAttr(Sema &S, Decl *D, const ParsedAttr &AL) {
+     return;
+   }
+ 
++  if (isa<TagDecl>(D) && S.Context.getTargetInfo().ignoresGNUAlignedOnTags() &&
++      AlignedAttr(S.Context, AL, true, nullptr).isGNU()) {
++    S.Diag(AL.getLoc(), diag::warn_attribute_ignored) << AL;
++    return;
++  }
++
+   if (AL.getNumArgs() == 0) {
+     D->addAttr(::new (S.Context) AlignedAttr(S.Context, AL, true, nullptr));
+     return;
+@@ -4910,8 +4916,9 @@ void Sema::AddAlignedAttr(Decl *D, const AttributeCommonInfo &CI, Expr *E,
+ 
+   AlignedAttr *AA = ::new (Context) AlignedAttr(Context, CI, true, ICE.get());
+   AA->setPackExpansion(IsPackExpansion);
+-  AA->setCachedAlignmentValue(
+-      static_cast<unsigned>(AlignVal * Context.getCharWidth()));
++  AA->setCachedAlignmentValue(static_cast<unsigned>(
++      AlignVal * Context.getCharWidth() *
++      (AA->isGNU() ? Context.getTargetInfo().getGNUAlignedUnit() : 1)));
+   D->addAttr(AA);
+ }
+ 
+diff --git a/clang/lib/Sema/SemaExpr.cpp b/clang/lib/Sema/SemaExpr.cpp
+index 5d4c5ff7d..cb627c0f2 100644
+--- a/clang/lib/Sema/SemaExpr.cpp
++++ b/clang/lib/Sema/SemaExpr.cpp
+@@ -16852,7 +16852,29 @@ ExprResult Sema::ActOnBuiltinOffsetOf(Scope *S, SourceLocation BuiltinLoc,
+   if (!ArgTInfo)
+     ArgTInfo = Context.getTrivialTypeSourceInfo(ArgTy, TypeLoc);
+ 
+-  return BuildBuiltinOffsetOf(BuiltinLoc, ArgTInfo, Desig, RParenLoc);
++  ExprResult Off =
++      BuildBuiltinOffsetOf(BuiltinLoc, ArgTInfo, Desig, RParenLoc);
++  if (!getLangOpts().VSPAHalfwordOffsetOf || Off.isInvalid())
++    return Off;
++  // -fvspa-halfword-offsetof: what the source wrote is (offsetof / 2). Only
++  // here, where the parser comes in: templates are not divided twice, and
++  // the layout itself stays in bytes.
++  Expr *E = Off.get();
++  Expr::EvalResult V;
++  if (!E->isInstantiationDependent() && E->EvaluateAsInt(V, Context) &&
++      V.Val.getInt()[0]) {
++    Diag(BuiltinLoc, Diags.getCustomDiagID(
++                         DiagnosticsEngine::Error,
++                         "offsetof in half-words (-fvspa-halfword-offsetof) of "
++                         "a member at an odd byte offset"));
++    return ExprError();
++  }
++  QualType Ty = Context.getSizeType();
++  Expr *Two = IntegerLiteral::Create(
++      Context, llvm::APInt(Context.getTypeSize(Ty), 2), Ty, BuiltinLoc);
++  ExprResult Half = BuildBinOp(nullptr, BuiltinLoc, BO_Div, E, Two);
++  return Half.isInvalid() ? Half
++                          : ActOnParenExpr(BuiltinLoc, RParenLoc, Half.get());
+ }
+ 
+ ExprResult Sema::ActOnChooseExpr(SourceLocation BuiltinLoc,
+diff --git a/llvm/include/llvm/IR/CMakeLists.txt b/llvm/include/llvm/IR/CMakeLists.txt
+index 5a7676b96..91bcc6f1c 100644
+--- a/llvm/include/llvm/IR/CMakeLists.txt
++++ b/llvm/include/llvm/IR/CMakeLists.txt
+@@ -12,6 +12,7 @@ tablegen(LLVM IntrinsicsAMDGPU.h -gen-intrinsic-enums -intrinsic-prefix=amdgcn)
+ tablegen(LLVM IntrinsicsARM.h -gen-intrinsic-enums -intrinsic-prefix=arm)
+ tablegen(LLVM IntrinsicsAVR.h -gen-intrinsic-enums -intrinsic-prefix=avr)
+ tablegen(LLVM IntrinsicsBPF.h -gen-intrinsic-enums -intrinsic-prefix=bpf)
++tablegen(LLVM IntrinsicsVSPA.h -gen-intrinsic-enums -intrinsic-prefix=vspa)
+ tablegen(LLVM IntrinsicsDirectX.h -gen-intrinsic-enums -intrinsic-prefix=dx)
+ tablegen(LLVM IntrinsicsHexagon.h -gen-intrinsic-enums -intrinsic-prefix=hexagon)
+ tablegen(LLVM IntrinsicsLoongArch.h -gen-intrinsic-enums -intrinsic-prefix=loongarch)
+diff --git a/llvm/include/llvm/IR/Intrinsics.td b/llvm/include/llvm/IR/Intrinsics.td
+index 37c9c7834..5af319b33 100644
+--- a/llvm/include/llvm/IR/Intrinsics.td
++++ b/llvm/include/llvm/IR/Intrinsics.td
+@@ -3224,5 +3224,6 @@ include "llvm/IR/IntrinsicsSPIRV.td"
+ include "llvm/IR/IntrinsicsVE.td"
+ include "llvm/IR/IntrinsicsDirectX.td"
+ include "llvm/IR/IntrinsicsLoongArch.td"
++include "llvm/IR/IntrinsicsVSPA.td"
+ 
+ #endif // TEST_INTRINSICS_SUPPRESS_DEFS
+diff --git a/llvm/include/llvm/IR/RuntimeLibcalls.td b/llvm/include/llvm/IR/RuntimeLibcalls.td
+index d5f38b967..f688188c3 100644
+--- a/llvm/include/llvm/IR/RuntimeLibcalls.td
++++ b/llvm/include/llvm/IR/RuntimeLibcalls.td
+@@ -3406,6 +3406,82 @@ def WasmSystemLibrary
+                              __small_fprintf), isOSEmscripten>,
+            __stack_chk_fail, __stack_chk_guard)>;
+ 
++//===----------------------------------------------------------------------===//
++// NXP VSPA2 Runtime Libcalls
++//===----------------------------------------------------------------------===//
++
++// The vendor C library's mem* functions count 16-bit chars; ours count
++// bytes and have their own names.
++def __vspa_memcpy : RuntimeLibcallImpl<MEMCPY>;
++def __vspa_memmove : RuntimeLibcallImpl<MEMMOVE>;
++def __vspa_memset : RuntimeLibcallImpl<MEMSET>;
++// Floating point: the vendor runtime library's soft-float functions (their
++// comparisons return a boolean, not libgcc's three-way result; see
++// TargetLoweringBase::getSoftFloatCmpLibcallPredicate). It has no unordered
++// test: __vspa_f_un/__vspa_d_un are ours.
++foreach op = ["add", "sub", "mul", "div"] in {
++  def __f_ # op : RuntimeLibcallImpl<!cast<RuntimeLibcall>(!toupper(op) # "_F32")>;
++  def __d_ # op : RuntimeLibcallImpl<!cast<RuntimeLibcall>(!toupper(op) # "_F64")>;
++}
++def __f_eq : RuntimeLibcallImpl<OEQ_F32>;
++def __f_ne : RuntimeLibcallImpl<UNE_F32>;
++def __f_lt : RuntimeLibcallImpl<OLT_F32>;
++def __f_le : RuntimeLibcallImpl<OLE_F32>;
++def __f_gt : RuntimeLibcallImpl<OGT_F32>;
++def __f_ge : RuntimeLibcallImpl<OGE_F32>;
++def __d_eq : RuntimeLibcallImpl<OEQ_F64>;
++def __d_ne : RuntimeLibcallImpl<UNE_F64>;
++def __d_lt : RuntimeLibcallImpl<OLT_F64>;
++def __d_le : RuntimeLibcallImpl<OLE_F64>;
++def __d_gt : RuntimeLibcallImpl<OGT_F64>;
++def __d_ge : RuntimeLibcallImpl<OGE_F64>;
++def __vspa_f_un : RuntimeLibcallImpl<UO_F32>;
++def __vspa_d_un : RuntimeLibcallImpl<UO_F64>;
++def __f_to_i32 : RuntimeLibcallImpl<FPTOSINT_F32_I32>;
++def __f_to_u32 : RuntimeLibcallImpl<FPTOUINT_F32_I32>;
++def __f_to_i64 : RuntimeLibcallImpl<FPTOSINT_F32_I64>;
++def __f_to_u64 : RuntimeLibcallImpl<FPTOUINT_F32_I64>;
++def __d_to_i32 : RuntimeLibcallImpl<FPTOSINT_F64_I32>;
++def __d_to_u32 : RuntimeLibcallImpl<FPTOUINT_F64_I32>;
++def __d_to_i64 : RuntimeLibcallImpl<FPTOSINT_F64_I64>;
++def __d_to_u64 : RuntimeLibcallImpl<FPTOUINT_F64_I64>;
++def __i32_to_f : RuntimeLibcallImpl<SINTTOFP_I32_F32>;
++def __u32_to_f : RuntimeLibcallImpl<UINTTOFP_I32_F32>;
++def __i64_to_f : RuntimeLibcallImpl<SINTTOFP_I64_F32>;
++def __u64_to_f : RuntimeLibcallImpl<UINTTOFP_I64_F32>;
++def __i32_to_d : RuntimeLibcallImpl<SINTTOFP_I32_F64>;
++def __u32_to_d : RuntimeLibcallImpl<UINTTOFP_I32_F64>;
++def __i64_to_d : RuntimeLibcallImpl<SINTTOFP_I64_F64>;
++def __u64_to_d : RuntimeLibcallImpl<UINTTOFP_I64_F64>;
++def __f_to_d : RuntimeLibcallImpl<FPEXT_F32_F64>;
++def __d_to_f : RuntimeLibcallImpl<FPROUND_F64_F32>;
++def __fp16_to_f : RuntimeLibcallImpl<FPEXT_F16_F32>;
++def __f_to_fp16 : RuntimeLibcallImpl<FPROUND_F32_F16>;
++
++def isVSPA2 : RuntimeLibcallPredicate<"TT.getArch() == Triple::vspa2">;
++def VSPA2SystemLibrary
++    : SystemRuntimeLibrary<isVSPA2,
++        (add (sub DefaultRuntimeLibcallImpls, memcpy, memmove, memset,
++                  __addsf3, __adddf3, __subsf3, __subdf3, __mulsf3, __muldf3,
++                  __divsf3, __divdf3, __eqsf2, __eqdf2, __nesf2, __nedf2,
++                  __ltsf2, __ltdf2, __lesf2, __ledf2, __gtsf2, __gtdf2,
++                  __gesf2, __gedf2, __unordsf2, __unorddf2,
++                  __fixsfsi, __fixunssfsi, __fixsfdi, __fixunssfdi,
++                  __fixdfsi, __fixunsdfsi, __fixdfdi, __fixunsdfdi,
++                  __floatsisf, __floatunsisf, __floatdisf, __floatundisf,
++                  __floatsidf, __floatunsidf, __floatdidf, __floatundidf,
++                  __extendsfdf2, __truncdfsf2, __extendhfsf2, __truncsfhf2),
++             __vspa_memcpy, __vspa_memmove, __vspa_memset,
++             __f_add, __d_add, __f_sub, __d_sub, __f_mul, __d_mul,
++             __f_div, __d_div, __f_eq, __f_ne, __f_lt, __f_le, __f_gt, __f_ge,
++             __d_eq, __d_ne, __d_lt, __d_le, __d_gt, __d_ge,
++             __vspa_f_un, __vspa_d_un,
++             __f_to_i32, __f_to_u32, __f_to_i64, __f_to_u64,
++             __d_to_i32, __d_to_u32, __d_to_i64, __d_to_u64,
++             __i32_to_f, __u32_to_f, __i64_to_f, __u64_to_f,
++             __i32_to_d, __u32_to_d, __i64_to_d, __u64_to_d,
++             __f_to_d, __d_to_f, __fp16_to_f, __f_to_fp16)>;
++
+ //===----------------------------------------------------------------------===//
+ // Legacy Default Runtime Libcalls
+ //===----------------------------------------------------------------------===//
+diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
+index c5af23252..a582ed2c7 100644
+--- a/llvm/include/llvm/TargetParser/Triple.h
++++ b/llvm/include/llvm/TargetParser/Triple.h
+@@ -69,6 +69,7 @@ public:
+     mips64,      // MIPS64: mips64, mips64r6, mipsn32, mipsn32r6
+     mips64el,    // MIPS64EL: mips64el, mips64r6el, mipsn32el, mipsn32r6el
+     msp430,      // MSP430: msp430
++    vspa2,       // VSPA2: NXP VSPA2 DSP (LA9310)
+     ppc,         // PPC: powerpc
+     ppcle,       // PPCLE: powerpc (little endian)
+     ppc64,       // PPC64: powerpc64, ppu
+diff --git a/llvm/lib/CodeGen/TargetLoweringBase.cpp b/llvm/lib/CodeGen/TargetLoweringBase.cpp
+index 44ce04e6c..45b266841 100644
+--- a/llvm/lib/CodeGen/TargetLoweringBase.cpp
++++ b/llvm/lib/CodeGen/TargetLoweringBase.cpp
+@@ -959,6 +959,21 @@ ISD::CondCode TargetLoweringBase::getSoftFloatCmpLibcallPredicate(
+   case RTLIB::impl___aeabi_fcmple:
+   case RTLIB::impl___aeabi_fcmpge:
+   case RTLIB::impl___aeabi_fcmpgt:
++  // NXP VSPA2's runtime library: booleans as well
++  case RTLIB::impl___f_eq:
++  case RTLIB::impl___f_ne:
++  case RTLIB::impl___f_lt:
++  case RTLIB::impl___f_le:
++  case RTLIB::impl___f_gt:
++  case RTLIB::impl___f_ge:
++  case RTLIB::impl___d_eq:
++  case RTLIB::impl___d_ne:
++  case RTLIB::impl___d_lt:
++  case RTLIB::impl___d_le:
++  case RTLIB::impl___d_gt:
++  case RTLIB::impl___d_ge:
++  case RTLIB::impl___vspa_f_un:
++  case RTLIB::impl___vspa_d_un:
+     /// The AEABI versions return a typical boolean value, so we can compare
+     /// against the integer result as simply != 0.
+     return ISD::SETNE;
+diff --git a/llvm/lib/IR/Intrinsics.cpp b/llvm/lib/IR/Intrinsics.cpp
+index 266af8e06..9ed892078 100644
+--- a/llvm/lib/IR/Intrinsics.cpp
++++ b/llvm/lib/IR/Intrinsics.cpp
+@@ -19,6 +19,7 @@
+ #include "llvm/IR/IntrinsicsAMDGPU.h"
+ #include "llvm/IR/IntrinsicsARM.h"
+ #include "llvm/IR/IntrinsicsBPF.h"
++#include "llvm/IR/IntrinsicsVSPA.h"
+ #include "llvm/IR/IntrinsicsHexagon.h"
+ #include "llvm/IR/IntrinsicsLoongArch.h"
+ #include "llvm/IR/IntrinsicsMips.h"
+diff --git a/llvm/lib/TargetParser/TargetDataLayout.cpp b/llvm/lib/TargetParser/TargetDataLayout.cpp
+index 18f0c1390..c1a56adb8 100644
+--- a/llvm/lib/TargetParser/TargetDataLayout.cpp
++++ b/llvm/lib/TargetParser/TargetDataLayout.cpp
+@@ -590,6 +590,12 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
+   case Triple::mips64:
+   case Triple::mips64el:
+     return computeMipsDataLayout(*this, ABIName);
++  case Triple::vspa2:
++    // NXP VSPA2: byte pointers (twice the half-word address) in 32 bits;
++    // '_' symbol prefix and 'L' private prefix as NXP's assembler wants.
++    // Address space 1: half-word addresses, the integer view of a pointer
++    // under -fvspa-halfword-ptrint (clang casts through it).
++    return "e-m:o-p:32:32-p1:32:32-i64:64-f64:64-a:0:32-n32-S32";
+   case Triple::msp430:
+     return "e-m:e-p:16:16-i32:16-i64:16-f32:16-f64:16-a:8-n8:16-S16";
+   case Triple::ppc:
+diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
+index 2e4fe7ce7..ce81e103f 100644
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -94,6 +94,8 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
+     return "mipsel";
+   case msp430:
+     return "msp430";
++  case vspa2:
++    return "vspa2";
+   case nvptx64:
+     return "nvptx64";
+   case nvptx:
+@@ -349,6 +351,9 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
+   case bpfeb:
+     return "bpf";
+ 
++  case vspa2:
++    return "vspa";
++
+   case sparcv9:
+   case sparcel:
+   case sparc:
+@@ -517,6 +522,7 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
+       .Case("mips64", mips64)
+       .Case("mips64el", mips64el)
+       .Case("msp430", msp430)
++      .Case("vspa2", vspa2)
+       .Case("ppc64", ppc64)
+       .Case("ppc32", ppc)
+       .Case("ppc", ppc)
+@@ -667,6 +673,7 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
+           .Case("avr", Triple::avr)
+           .Case("m68k", Triple::m68k)
+           .Case("msp430", Triple::msp430)
++          .Case("vspa2", Triple::vspa2)
+           .Cases({"mips", "mipseb", "mipsallegrex", "mipsisa32r6", "mipsr6"},
+                  Triple::mips)
+           .Cases({"mipsel", "mipsallegrexel", "mipsisa32r6el", "mipsr6el"},
+@@ -1027,6 +1034,7 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
+   case Triple::mips64el:
+   case Triple::mips:
+   case Triple::msp430:
++  case Triple::vspa2:
+   case Triple::nvptx64:
+   case Triple::nvptx:
+   case Triple::ppc64le:
+@@ -1793,6 +1801,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
+   case llvm::Triple::hsail:
+   case llvm::Triple::kalimba:
+   case llvm::Triple::lanai:
++  case llvm::Triple::vspa2:
+   case llvm::Triple::loongarch32:
+   case llvm::Triple::m68k:
+   case llvm::Triple::mips:
+@@ -1904,6 +1913,7 @@ Triple Triple::get32BitArchVariant() const {
+   case Triple::hsail:
+   case Triple::kalimba:
+   case Triple::lanai:
++  case Triple::vspa2:
+   case Triple::loongarch32:
+   case Triple::m68k:
+   case Triple::mips:
+@@ -2004,6 +2014,7 @@ Triple Triple::get64BitArchVariant() const {
+   case Triple::hexagon:
+   case Triple::kalimba:
+   case Triple::lanai:
++  case Triple::vspa2:
+   case Triple::m68k:
+   case Triple::msp430:
+   case Triple::r600:
+@@ -2132,6 +2143,7 @@ Triple Triple::getBigEndianArchVariant() const {
+   case Triple::loongarch32:
+   case Triple::loongarch64:
+   case Triple::msp430:
++  case Triple::vspa2:
+   case Triple::nvptx64:
+   case Triple::nvptx:
+   case Triple::r600:
+@@ -2272,6 +2284,7 @@ bool Triple::isLittleEndian() const {
+   case Triple::mips64el:
+   case Triple::mipsel:
+   case Triple::msp430:
++  case Triple::vspa2:
+   case Triple::nvptx64:
+   case Triple::nvptx:
+   case Triple::ppcle:
+@@ -2545,6 +2558,7 @@ ExceptionHandling Triple::getDefaultExceptionHandling() const {
+   case Triple::lanai:
+   case Triple::m68k:
+   case Triple::msp430:
++  case Triple::vspa2:
+   case Triple::systemz:
+   case Triple::xcore:
+   case Triple::xtensa:
