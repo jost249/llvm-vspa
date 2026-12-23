@@ -308,10 +308,19 @@ without calls whose latch is `i' = i + C` (`C` a power of two, either sign)
 compared `ne` against an immediate or a loop-invariant bound. The test is at
 the end, so the body runs at least once and the count `(B - i0) / C` is at
 least 1 (the machine does not model a count of 0). A latch `i' < B` (`lt`
-or unsigned `lo`, `C > 0`; also written `B > i'`) counts `max(1, ceil((B - i0) / C))`, computed as
-`B > i0 ? ((B - i0 - 1) >>u k) + 1 : 1` without overflow (`for (i = 0; i <
-n; i += 32)` in vec_axpy; `tests/c/t_hwloop.c` dw32, dwu8, for32: bounds
-below the start, past 65535 iterations, near 2^31 and 2^32). It emits `SETLOOP n` at
+or unsigned `lo`, `C > 0`; also written `B > i'`) counts from the first value
+the test sees, `f = i0 + C`: `B > f ? ((B - f - 1) >>u k) + 2 : 1`. If `i0`
+is a constant that does not wrap in the first step, the same count is
+`B > i0 ? ((B - i0 - 1) >>u k) + 1 : 1`, one operation less. Until
+2026-12-23 the second form was used for every `i0`. LLVM often starts a
+counter one step early (`for (i = 0; i < 32; i += 4)` from -4, with an
+unsigned test), and then the count was 1. A step over 1 can also pass `B` for
+ever by wrapping. Constant loops of that kind stay software loops; any other
+loop with such a step needs the mark `!vspa.finite` from VSPALoopBounds
+(scalar evolution counts it, or it must make progress and has no volatile or
+atomic access). A `ne` loop with `i0 = B` ends after 2^32 / |C| iterations;
+the chunk wrapper counts those too (a rest of 0 is 2^32). Tests: `tests/c/t_hwloop.c` and
+`tests/rand_loops.py`. The pass emits `SETLOOP n` at
 the end of the preheader and a `LOOPEND` terminator, which prints nothing;
 the counter disappears when only the test read it. `set.loop` takes at most
 65535: unless the count is a known constant up to that, a small software

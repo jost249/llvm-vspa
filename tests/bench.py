@@ -56,8 +56,9 @@ def incs(src: Path) -> list:
 
 
 def clang_incs(src: Path) -> list:
-    """clang also gets vspa_intrinsics.h (NXP's compiler has its own)."""
-    return incs(src) + ["-I", HERE.parent / "include"]
+    """clang also gets vspa_intrinsics.h (NXP's compiler has its own), and no
+    header of this machine: -nostdlibinc and a small math.h of our own."""
+    return incs(src) + ["-I", HERE.parent / "include", "-nostdlibinc", "-isystem", HERE / "bench" / "include"]
 
 
 def fs_reference(src: Path) -> bool:

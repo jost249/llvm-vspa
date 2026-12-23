@@ -13,6 +13,11 @@
 // loop's latch branch as `!vspa.maxtrip !{i64 N}`; VSPAHWLoops reads it from
 // the machine block's IR block and leaves out the chunk wrapper.
 //
+// It also marks the header's branch `!vspa.finite` if the loop ends: scalar
+// evolution can count it, or the language says that it makes progress and it
+// has no volatile or atomic access. A counter with a step over 1 can wrap past
+// its bound for ever, and VSPAHWLoops must not give such a loop a count.
+//
 //===----------------------------------------------------------------------===//
 
 #include "VSPA.h"
@@ -54,8 +59,21 @@ bool VSPALoopBounds::runOnFunction(Function &F) {
   ScalarEvolution &SE = getAnalysis<ScalarEvolutionWrapperPass>().getSE();
   bool Changed = false;
   for (Loop *L : LI.getLoopsInPreorder()) {
+    if (!L->isInnermost())
+      continue;
+    auto Volatile = [](const Instruction &I) {
+      return I.isVolatile() || I.isAtomic();
+    };
+    if (!isa<SCEVCouldNotCompute>(SE.getBackedgeTakenCount(L)) ||
+        (isMustProgress(L) && none_of(L->blocks(), [&](const BasicBlock *BB) {
+           return any_of(*BB, Volatile);
+         }))) {
+      L->getHeader()->getTerminator()->setMetadata(
+          "vspa.finite", MDNode::get(F.getContext(), {}));
+      Changed = true;
+    }
     // One block: the machine loop is then exactly this loop.
-    if (!L->isInnermost() || L->getNumBlocks() != 1)
+    if (L->getNumBlocks() != 1)
       continue;
     BasicBlock *Latch = L->getLoopLatch();
     if (!Latch)

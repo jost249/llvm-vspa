@@ -19,11 +19,25 @@
 //                                       or BCC B, %in with the condition
 //                                       turned round)
 //
-// into `SETLOOP (B - i0) / C` (lt, lo: max(1, ceil((B - i0) / C)), the
-// body having run once before the first test) at the end of the preheader
-// and a LOOPEND
-// terminator; the counter goes away when nothing else reads it. The body runs
-// at least once (the test is at its end), so the count is at least 1. The
+// into `SETLOOP N` at the end of the preheader and a LOOPEND terminator; the
+// counter goes away when nothing else reads it. The body runs at least once
+// (the test is at its end), so N is at least 1:
+//
+//   ne, eq   N = (B - i0) / C  (mod 2^32)
+//   lt, lo   N = 1                            if f >= B
+//            N = floor((B - f - 1) / C) + 2   otherwise
+//
+// with f = i0 + C (mod 2^32), the first value the test sees. i0 itself is not
+// a value of the test and can lie on the other side of the wrap: LLVM likes to
+// count `for (i = 0; i < 32; i += 4)` from i0 = -4 with an unsigned test.
+//
+// Both are exact when the loop ends. A step over 1 can also miss B for ever
+// (`i != 31`, or `i < B` with B in the last C - 1 values: the counter wraps
+// and starts again). Such a loop is left alone if B and i0 are constants; else
+// VSPALoopBounds must have marked it `!vspa.finite`. A `ne` loop that starts
+// at i0 = B ends too, after 2^32 / |C| times; a count of 2^32 is held as 0.
+//
+// The
 // counter takes at most 65535 (ISS); unless the count is a known constant
 // below that, the loop runs in chunks of at most 65535 iterations under a
 // small software loop around it.
@@ -169,6 +183,46 @@ bool VSPAHWLoops::convert(MachineLoop &L) {
   if (!Out || (Exit && Exit != Out))
     return false;
 
+  // Constants, as 32-bit patterns.
+  auto Imm = [&](Register R) -> std::optional<uint32_t> {
+    MachineInstr *D = MRI->getVRegDef(R);
+    if (D && D->getOpcode() == VSPA::MVi && D->getOperand(1).isImm())
+      return uint32_t(D->getOperand(1).getImm());
+    return std::nullopt;
+  };
+  // A value in the order of the test (lt: signed; lo: unsigned).
+  auto Ord = [&](uint32_t V) {
+    return CC == VSPACC::LT ? int64_t(int32_t(V)) : int64_t(V);
+  };
+  const int64_t Top = CC == VSPACC::LT ? INT32_MAX : UINT32_MAX;
+  unsigned Shift = Log2_64(C > 0 ? C : -C);
+  std::optional<uint32_t> VI = Imm(I0), VB;
+  if (Opc == VSPA::BCCri)
+    VB = uint32_t(Br.getOperand(1).getImm());
+  else if (Br.getOperand(1 - InOp).getReg().isVirtual())
+    VB = Imm(Br.getOperand(1 - InOp).getReg());
+
+  // The count, if both ends are constants.
+  std::optional<int64_t> Known;
+  if (VI && VB) {
+    if (Less) {
+      int64_t F = Ord(*VI + uint32_t(C)), E = Ord(*VB);
+      int64_t More = F >= E ? 0 : ((E - F - 1) >> Shift) + 1;
+      if (F + More * C > Top || More == UINT32_MAX)
+        return false; // never reaches B, or 2^32 times
+      Known = More + 1;
+    } else {
+      uint32_t D = C > 0 ? *VB - *VI : *VI - *VB;
+      if (D == 0 || (D & ((uint64_t(1) << Shift) - 1)))
+        return false; // 2^32 / |C| times, or never reaches B
+      Known = D >> Shift;
+    }
+  } else if (Shift) {
+    const BasicBlock *BB = Body->getBasicBlock();
+    if (!BB || !BB->getTerminator()->getMetadata("vspa.finite"))
+      return false;
+  }
+
   // The bound: an immediate or a register from outside the loop.
   const DebugLoc DL = Br.getDebugLoc();
   MachineBasicBlock::iterator PreEnd = Pre->getFirstTerminator();
@@ -184,57 +238,63 @@ bool VSPAHWLoops::convert(MachineLoop &L) {
       return false;
   }
 
-  // N = (B - i0) / C, exact: (B - i0) >> k, or (i0 - B) >> k for C < 0.
-  auto Imm = [&](Register R) -> std::optional<int64_t> {
-    MachineInstr *D = MRI->getVRegDef(R);
-    if (D && D->getOpcode() == VSPA::MVi && D->getOperand(1).isImm())
-      return D->getOperand(1).getImm();
-    return std::nullopt;
-  };
-  unsigned Shift = Log2_64(C > 0 ? C : -C);
-  std::optional<int64_t> Known;
-  if (auto VI = Imm(I0))
-    if (auto VB = Imm(B)) {
-      if (Less) {
-        int64_t D = CC == VSPACC::LO ? int64_t(uint32_t(*VB)) - int64_t(uint32_t(*VI))
-                                     : *VB - *VI;
-        Known = D <= 0 ? 1 : ((D - 1) >> Shift) + 1;
-      } else {
-        Known = (C > 0 ? *VB - *VI : *VI - *VB) >> Shift;
-      }
-    }
+  bool Chunked = !Known || *Known > MaxCount;
+  // Scalar evolution's bound (VSPALoopBounds) on the iterations.
+  uint64_t MaxTrip = uint64_t(1) << 32;
+  if (!Known)
+    if (const BasicBlock *BB = Body->getBasicBlock())
+      if (const MDNode *MD = BB->getTerminator()->getMetadata("vspa.maxtrip"))
+        if (auto *CI = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0)))
+          MaxTrip = CI->getZExtValue();
+  if (!Known)
+    Chunked = MaxTrip > (uint64_t)MaxCount;
+
   Register N;
   if (Known && *Known >= 1 && *Known <= MaxCount) {
     // A known count: an immediate, so that the pipeliner sees it too.
     N = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::MVi), N).addImm(*Known);
   } else if (Less) {
-    // B > i0 (signed for lt, unsigned for lo): ((B - i0 - 1) >>u k) + 1,
-    // exact in 32 bits; else 1.
+    // B > f (signed for lt, unsigned for lo): ((B - f - 1) >>u k) + 2, else 1.
+    // If i0 is a constant that comes before f, the same count without f:
+    // B > i0: ((B - i0 - 1) >>u k) + 1, else 1.
+    Register From = I0;
+    int64_t Plus = 1;
+    if (!VI || Ord(*VI) + C > Top) {
+      Plus = 2;
+      From = MRI->createVirtualRegister(&VSPA::GPRRegClass);
+      if (VI)
+        BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::MVi), From)
+            .addImm(int32_t(*VI + uint32_t(C)));
+      else
+        BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::ADDri), From)
+            .addReg(I0)
+            .addImm(C);
+    }
     Register Diff = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     Register Dm1 = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     Register Q = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     Register N1 = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     Register One = MRI->createVirtualRegister(&VSPA::GPRRegClass);
-    BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::SUBrr), Diff).addReg(B).addReg(I0);
+    BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::SUBrr), Diff).addReg(B).addReg(From);
     BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::ADDri), Dm1).addReg(Diff).addImm(-1);
     Register Sh = Dm1;
     if (Shift) {
       Sh = Q;
       BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::SRri), Q).addReg(Dm1).addImm(Shift);
     }
-    BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::ADDri), N1).addReg(Sh).addImm(1);
+    BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::ADDri), N1).addReg(Sh).addImm(Plus);
     BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::MVi), One).addImm(1);
     N = MRI->createVirtualRegister(&VSPA::GPRRegClass);
     BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::SELrr), N)
         .addReg(B)
-        .addReg(I0)
+        .addReg(From)
         .addReg(N1)
         .addReg(One)
         .addImm(CC == VSPACC::LO ? VSPACC::HI : VSPACC::GT);
   } else {
     Register Diff;
-    if (Imm(C > 0 ? I0 : B) == std::optional<int64_t>(0)) {
+    if (Imm(C > 0 ? I0 : B) == std::optional<uint32_t>(0)) {
       Diff = C > 0 ? B : I0;
     } else {
       Diff = MRI->createVirtualRegister(&VSPA::GPRRegClass);
@@ -244,20 +304,20 @@ bool VSPAHWLoops::convert(MachineLoop &L) {
     }
     N = Diff;
     if (Shift) {
-      N = MRI->createVirtualRegister(&VSPA::GPRRegClass);
-      BuildMI(*Pre, PreEnd, DL, TII->get(VSPA::SRri), N)
-          .addReg(Diff)
-          .addImm(Shift);
+      auto Next = [&](unsigned Opc, int64_t V) {
+        Register R = MRI->createVirtualRegister(&VSPA::GPRRegClass);
+        BuildMI(*Pre, PreEnd, DL, TII->get(Opc), R).addReg(N).addImm(V);
+        N = R;
+      };
+      // B = i0 is 2^32 / |C| iterations, if the loop can have so many.
+      bool Full = !Known && MaxTrip >= uint64_t(1) << (32 - Shift);
+      if (Full)
+        Next(VSPA::ADDri, -1);
+      Next(VSPA::SRri, Shift);
+      if (Full)
+        Next(VSPA::ADDri, 1);
     }
   }
-
-  bool Chunked = !Known || *Known < 1 || *Known > MaxCount;
-  // Scalar evolution's bound (VSPALoopBounds) on the iterations.
-  if (Chunked && !Known)
-    if (const BasicBlock *BB = Body->getBasicBlock())
-      if (const MDNode *MD = BB->getTerminator()->getMetadata("vspa.maxtrip"))
-        if (auto *CI = mdconst::dyn_extract<ConstantInt>(MD->getOperand(0)))
-          Chunked = CI->getZExtValue() > (uint64_t)MaxCount;
 
   Br.eraseFromParent();
   if (Jmp)
@@ -288,6 +348,7 @@ bool VSPAHWLoops::convert(MachineLoop &L) {
 
   // The counter holds at most MaxCount: run the loop in chunks.
   //   Pre -> OH: %r = PHI N, %r'; %c = min(%r, Max); set.loop %c
+  //          (%r = 0 is 2^32: compare %r - 1)
   //       -> Body (hardware loop) -> OL: %r' = %r - %c; jmp.ne OH; jmp Out
   MachineFunction &MF = *Body->getParent();
   MachineBasicBlock *OH = MF.CreateMachineBasicBlock(Body->getBasicBlock());
@@ -334,9 +395,14 @@ bool VSPAHWLoops::convert(MachineLoop &L) {
       .addMBB(OL);
   MachineBasicBlock::iterator OHEnd = OH->end();
   BuildMI(*OH, OHEnd, DL, TII->get(VSPA::MVi), Max).addImm(MaxCount);
+  Register RTest = R;
+  if (!Known) {
+    RTest = MRI->createVirtualRegister(&VSPA::GPRRegClass);
+    BuildMI(*OH, OHEnd, DL, TII->get(VSPA::ADDri), RTest).addReg(R).addImm(-1);
+  }
   BuildMI(*OH, OHEnd, DL, TII->get(VSPA::SELri), Cnt)
-      .addReg(R)
-      .addImm(MaxCount)
+      .addReg(RTest)
+      .addImm(Known ? MaxCount : MaxCount - 1)
       .addReg(Max)
       .addReg(R)
       .addImm(VSPACC::HI);
