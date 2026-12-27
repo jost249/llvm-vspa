@@ -55,7 +55,7 @@ is not published: the simulator harness `iss.py` and the bundle packer `vspa-pac
 | Milestone | State |
 |---|---|
 | L0: target registers, output assembles | done |
-| L1: scalar C, differential tests on the ISS | 38/38 pass at `-O0`, `-O1`, `-O2`, `-Os`; every `.sx` passes `vspa-check --strict` (the Lean timing checker) with 0 errors |
+| L1: scalar C, differential tests on the ISS | 40/40 pass at `-O0`, `-O1`, `-O2`, `-Os`; every `.sx` passes `vspa-check --strict` (the Lean timing checker) with 0 errors |
 | L2: interop with NXP's compiler, both directions | `t_interop` passes; `-fvspa-halfword-pointers-in-memory` (off by default) also stores pointers in NXP's format, for sharing structs that hold pointers |
 | L3: `vspa-pack` as a post-pass | works, but no longer changes the cycles of any benchmark: clang bundles the code itself (L4) |
 | L4: scheduling, bundles, addressing, hardware loops, DSP and AU intrinsics | scheduling, address IVs, hardware loops, software pipelining done; AU intrinsics (`include/vspa_intrinsics.h`) done, scheduled across the vector registers' rows; loops of AU intrinsics are modulo-scheduled after register allocation; scalar DSP intrinsics `__ff1`, `__abs`, `__log2` done (also clz/ctz through `ff1`) |

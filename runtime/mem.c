@@ -5,13 +5,14 @@
  * turn back into calls. LLVM calls them with its own convention (byte
  * addresses in g registers), so the addresses are integers here: as
  * pointers, clang would pass them in a registers. They are byte addresses,
- * so they become pointers by a bit cast, not by a C cast (which
- * -fvspa-halfword-ptrint reads as a half-word address). */
+ * so they become pointers by an offset from the null pointer. A C cast
+ * would read them as half-word addresses (-fvspa-halfword-ptrint), and so
+ * would a bit cast under -fvspa-halfword-pointers-in-memory. */
 typedef unsigned int size_t;
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
-#define BYTES(a) __builtin_bit_cast(u8 *, (a))
+#define BYTES(a) ((u8 *)0 + (a))
 
 u32 __vspa_memcpy(u32 dst, u32 src, size_t n) {
   u8 *d = BYTES(dst);

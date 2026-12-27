@@ -472,8 +472,10 @@ What it trades, under the option:
 - No relocation stores bit 31 (the halved sum has 31 bits), so an odd byte
   address cast to an integer in initialized data is refused at compile
   time.
-- Code that needs byte addresses as integers uses
-  `__builtin_bit_cast(u32, p)` (`runtime/mem.c` does).
+- Code that needs byte addresses as integers uses `(u32)((char *)p - (char *)0)`,
+  and `(char *)0 + a` for the way back (`runtime/mem.c` does). A bit cast is
+  not the same: it reads the pointer as it lies in memory, so under
+  `-fvspa-halfword-pointers-in-memory` it gives the half-word address.
 
 Not covered, by design: `offsetof` and `sizeof` count 8-bit bytes. The
 struct layout in memory is NXP's, but asserts that compare `offsetof`
