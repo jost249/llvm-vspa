@@ -38,6 +38,7 @@ public:
                              Instruction *I = nullptr) const override;
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+  SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
 
 private:
   SDValue lowerSymbol(SDValue Target, int64_t Offset, const SDLoc &DL,

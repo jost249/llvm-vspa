@@ -68,6 +68,7 @@ VSPATargetLowering::VSPATargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::ExternalSymbol, MVT::i32, Custom);
 
   setOperationAction(ISD::BR_CC, MVT::i32, Custom);
+  setTargetDAGCombine(ISD::TokenFactor);
   setOperationAction(ISD::BRCOND, MVT::Other, Expand);
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
   setOperationAction(ISD::SETCC, MVT::i32, Expand);
@@ -276,36 +277,140 @@ SDValue VSPATargetLowering::LowerLOAD(SDValue Op, SelectionDAG &DAG) const {
   return DAG.getMergeValues({V, Half.getValue(1)}, DL);
 }
 
+// The store of the half-word behind a BYTE_CHAIN, and the BYTE_START that the
+// load of its half-word hangs on.
+static SDNode *byteStart(SDNode *ByteChain) {
+  auto *S = dyn_cast<StoreSDNode>(ByteChain->getOperand(0));
+  auto *L = S ? dyn_cast<LoadSDNode>(S->getChain()) : nullptr;
+  if (!L || L->getChain().getOpcode() != VSPAISD::BYTE_START)
+    report_fatal_error("VSPA: a lowered byte store has lost its load");
+  return L->getChain().getNode();
+}
+
+// Lower the byte store ST with Lower, which gets the chain for the load of the
+// half-word and returns the store of it. Two 8-bit stores to different bytes
+// do not alias, so by now their chains may be parallel; but each of them
+// rewrites a half-word, and if they share it, the second must read what the
+// first wrote. So all of them are put in one order: ST goes behind every byte
+// store lowered so far that does not depend on ST, and the others behind ST.
+// Of those, the load has to be moved too: a store may depend on ST by its value
+// only, and then its load does not.
+//
+// The chain out of a lowered byte store is a BYTE_CHAIN. The stores of a
+// TokenFactor are taken to be independent (a load takes the value of the first
+// one that fits), and those lowered here follow each other. BYTE_CHAIN hides
+// them until PerformDAGCombine has left only the last one. The chain into the
+// load is a BYTE_START with a number of its own: so the load is never the same
+// node as another load, on which ST could depend, and can go behind ST.
+static SDValue
+chainByteStores(StoreSDNode *ST, SelectionDAG &DAG,
+                function_ref<SDValue(SDValue)> Lower) {
+  SmallPtrSet<const SDNode *, 32> After;
+  SmallVector<const SDNode *, 32> Work{ST};
+  while (!Work.empty())
+    for (const SDNode *U : Work.pop_back_val()->users())
+      if (After.insert(U).second)
+        Work.push_back(U);
+  SDLoc DL(ST);
+  SmallVector<SDValue, 8> Chains{ST->getChain()};
+  SmallVector<SDNode *, 8> Behind;
+  uint64_t Number = 0;
+  for (SDNode &N : DAG.allnodes()) {
+    if (N.getOpcode() == VSPAISD::BYTE_START)
+      Number = std::max(Number, N.getConstantOperandVal(1) + 1);
+    if (N.getOpcode() != VSPAISD::BYTE_CHAIN || N.use_empty())
+      continue;
+    if (!After.count(&N))
+      Chains.push_back(SDValue(&N, 0));
+    else if (SDNode *S = byteStart(&N); !After.count(S))
+      Behind.push_back(S);
+  }
+  SDValue Chain = Chains.size() == 1
+                      ? Chains[0]
+                      : DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Chains);
+  Chain = DAG.getNode(VSPAISD::BYTE_START, DL, MVT::Other, Chain,
+                      DAG.getTargetConstant(Number, DL, MVT::i32));
+  SDValue Out =
+      DAG.getNode(VSPAISD::BYTE_CHAIN, DL, MVT::Other, Lower(Chain));
+  for (SDNode *S : Behind)
+    DAG.UpdateNodeOperands(S,
+                           DAG.getNode(ISD::TokenFactor, DL, MVT::Other,
+                                       S->getOperand(0), Out),
+                           S->getOperand(1));
+  return Out;
+}
+
+SDValue VSPATargetLowering::PerformDAGCombine(SDNode *N,
+                                              DAGCombinerInfo &DCI) const {
+  if (!DCI.isAfterLegalizeDAG())
+    return SDValue();
+  if (N->getOpcode() == VSPAISD::BYTE_START)
+    return N->getOperand(0);
+  if (N->getOpcode() == VSPAISD::BYTE_CHAIN)
+    return none_of(N->users(),
+                   [](SDNode *U) {
+                     return U->getOpcode() == ISD::TokenFactor;
+                   })
+               ? N->getOperand(0)
+               : SDValue();
+  if (N->getOpcode() != ISD::TokenFactor ||
+      none_of(N->op_values(), [](SDValue O) {
+        return O.getOpcode() == VSPAISD::BYTE_CHAIN;
+      }))
+    return SDValue();
+  // Leave out what comes before another operand. Only the chains count: a store
+  // that comes before an operand by a value alone, through a load of what it
+  // wrote, loses its last use when that load is replaced by the stored value.
+  SmallPtrSet<const SDNode *, 32> Before;
+  SmallVector<const SDNode *, 32> Work;
+  for (SDValue O : N->op_values())
+    Work.push_back(O.getNode());
+  while (!Work.empty() && Before.size() < 8192)
+    for (SDValue P : Work.pop_back_val()->op_values())
+      if (P.getValueType() == MVT::Other && Before.insert(P.getNode()).second)
+        Work.push_back(P.getNode());
+  SmallVector<SDValue, 8> Keep;
+  for (SDValue O : N->op_values())
+    if (!Before.count(O.getNode()))
+      Keep.push_back(O);
+  if (Keep.size() == N->getNumOperands() || Keep.empty())
+    return SDValue();
+  return Keep.size() == 1 ? Keep[0]
+                          : DCI.DAG.getNode(ISD::TokenFactor, SDLoc(N),
+                                            MVT::Other, Keep);
+}
+
 // An 8-bit store: read the half-word, replace the byte, write it back.
 SDValue VSPATargetLowering::LowerSTORE(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
   auto *ST = cast<StoreSDNode>(Op);
   assert(ST->isTruncatingStore() && ST->getMemoryVT() == MVT::i8 &&
          "only 8-bit stores are custom");
-  SDValue Chain = ST->getChain();
   SDValue Ptr = ST->getBasePtr();
   SDValue Val = ST->getValue();
   auto Flags = ST->getMemOperand()->getFlags();
   SDValue Base = DAG.getNode(ISD::AND, DL, MVT::i32, Ptr,
                              DAG.getSignedConstant(-2, DL, MVT::i32));
   MachinePointerInfo PI(ST->getAddressSpace());
-  SDValue Half = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i32, Chain, Base, PI,
-                                MVT::i16, Align(2),
-                                Flags & ~MachineMemOperand::MOStore);
-  SDValue Odd = DAG.getNode(ISD::AND, DL, MVT::i32, Ptr,
-                            DAG.getConstant(1, DL, MVT::i32));
-  SDValue Sh = DAG.getNode(ISD::SHL, DL, MVT::i32, Odd,
-                           DAG.getConstant(3, DL, MVT::i32));
-  SDValue Mask = DAG.getNode(ISD::SHL, DL, MVT::i32,
-                             DAG.getConstant(0xFF, DL, MVT::i32), Sh);
-  SDValue Kept = DAG.getNode(ISD::AND, DL, MVT::i32, Half,
-                             DAG.getNOT(DL, Mask, MVT::i32));
-  SDValue Byte = DAG.getNode(ISD::AND, DL, MVT::i32, Val,
-                             DAG.getConstant(0xFF, DL, MVT::i32));
-  SDValue New = DAG.getNode(ISD::OR, DL, MVT::i32, Kept,
-                            DAG.getNode(ISD::SHL, DL, MVT::i32, Byte, Sh));
-  return DAG.getTruncStore(Half.getValue(1), DL, New, Base, PI, MVT::i16,
-                           Align(2), Flags);
+  return chainByteStores(ST, DAG, [&](SDValue Chain) {
+    SDValue Half = DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i32, Chain, Base, PI,
+                                  MVT::i16, Align(2),
+                                  Flags & ~MachineMemOperand::MOStore);
+    SDValue Odd = DAG.getNode(ISD::AND, DL, MVT::i32, Ptr,
+                              DAG.getConstant(1, DL, MVT::i32));
+    SDValue Sh = DAG.getNode(ISD::SHL, DL, MVT::i32, Odd,
+                             DAG.getConstant(3, DL, MVT::i32));
+    SDValue Mask = DAG.getNode(ISD::SHL, DL, MVT::i32,
+                               DAG.getConstant(0xFF, DL, MVT::i32), Sh);
+    SDValue Kept = DAG.getNode(ISD::AND, DL, MVT::i32, Half,
+                               DAG.getNOT(DL, Mask, MVT::i32));
+    SDValue Byte = DAG.getNode(ISD::AND, DL, MVT::i32, Val,
+                               DAG.getConstant(0xFF, DL, MVT::i32));
+    SDValue New = DAG.getNode(ISD::OR, DL, MVT::i32, Kept,
+                              DAG.getNode(ISD::SHL, DL, MVT::i32, Byte, Sh));
+    return DAG.getTruncStore(Half.getValue(1), DL, New, Base, PI, MVT::i16,
+                             Align(2), Flags);
+  });
 }
 
 //===----------------------------------------------------------------------===//

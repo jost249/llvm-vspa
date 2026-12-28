@@ -97,6 +97,14 @@ def VSPAcallseq_end : SDNode<"ISD::CALLSEQ_END", SDT_VSPACallSeqEnd,
 def VSPAhaddr : SDNode<"VSPAISD::HADDR", SDT_VSPAHAddr>;
 // Compare and branch: x, y, condition, target.
 def VSPAbrcc : SDNode<"VSPAISD::BR_CC", SDT_VSPABrCC, [SDNPHasChain]>;
+// The chain out of a byte store, which no combine looks through
+// (chainByteStores in VSPAISelLowering.cpp).
+def VSPAbytechain : SDNode<"VSPAISD::BYTE_CHAIN", SDTypeProfile<0, 0, []>,
+                           [SDNPHasChain]>;
+// The chain into the load of a byte store: a number that no other one has.
+def VSPAbytestart : SDNode<"VSPAISD::BYTE_START",
+                           SDTypeProfile<0, 1, [SDTCisVT<0, i32>]>,
+                           [SDNPHasChain]>;
 // Compare and select: x, y, true value, false value, condition.
 def VSPAselcc : SDNode<"VSPAISD::SELECT_CC", SDT_VSPASelectCC>;
 // Store an outgoing stack argument at [sp-k] right before a call.

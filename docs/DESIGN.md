@@ -51,7 +51,7 @@ addresses are doubled too, so function pointers are ordinary pointers.
 | 32-bit at byte `p + c` (`c` even) | `sr.s gT, p, 1; mv aT, gT; ld gD, [aT+c/2]` |
 | 16-bit | same with `ldh` / `ldh.s` / `sth` |
 | 8-bit load | the half-word at `p & ~1`, shifted right by `8 * (p & 1)` |
-| 8-bit store | read the half-word, merge the byte, write it back |
+| 8-bit store | read the half-word, merge the byte, write it back; one byte store behind the other (`chainByteStores`), because two bytes of one half-word do not alias for LLVM |
 | global `g + c` | `mv aT, _g; ld gD, [aT+c/2]` |
 | frame object | `ld gD, [sp-k]` |
 

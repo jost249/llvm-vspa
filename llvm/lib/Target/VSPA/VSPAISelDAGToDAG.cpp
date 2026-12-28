@@ -620,6 +620,12 @@ void VSPADAGToDAGISel::Select(SDNode *N) {
                          CurDAG->getTargetConstant(0, DL, MVT::i32));
     return;
   }
+  if (N->getOpcode() == VSPAISD::BYTE_CHAIN ||
+      N->getOpcode() == VSPAISD::BYTE_START) {
+    ReplaceUses(SDValue(N, 0), N->getOperand(0));
+    CurDAG->RemoveDeadNode(N);
+    return;
+  }
   if (selectIntrinsic(N))
     return;
   SelectCode(N);
